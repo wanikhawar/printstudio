@@ -235,6 +235,15 @@ pub fn open(parent: &impl IsA<gtk::Window>, title: &str, count: u32, start: u32,
         glib::ControlFlow::Continue
     }));
 
+    // Every handler above holds only a weak reference, so something must own
+    // the viewer while its window is open; without this it is freed when
+    // `open` returns and the buttons and keys silently do nothing. Released on
+    // destroy, which breaks the window <-> viewer cycle.
+    let owner = std::cell::RefCell::new(Some(v.clone()));
+    window.connect_destroy(move |_| {
+        owner.borrow_mut().take();
+    });
+
     v.render();
     window.present();
 }
