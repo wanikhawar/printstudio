@@ -151,6 +151,27 @@ pub struct PrinterInfo {
 const DEFAULT_MARGIN: f64 = 9.0;
 
 impl PrinterInfo {
+    /// The driver's duplex option, if it can flip on the short edge.
+    /// Matched by suffix because vendors rename it (Brother: `BRDuplex`).
+    pub fn duplex_keyword(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|o| o.keyword.ends_with("Duplex") && o.choices.iter().any(|(v, _)| v == "DuplexTumble"))
+            .map(|o| o.keyword.as_str())
+    }
+
+    /// Override whatever duplex setting is in `options`. The job's layout has
+    /// already decided how the paper must be handled: short-edge for a booklet
+    /// on the duplexer, strictly one-sided for each manual pass (a leftover
+    /// Duplex setting would put two "front" pages on one sheet).
+    pub fn force_duplex(&self, options: &mut Vec<(String, String)>, short_edge: bool) {
+        let Some(keyword) = self.duplex_keyword() else { return };
+        options.retain(|(k, _)| k != keyword && k != "sides");
+        let (ppd, ipp) = if short_edge { ("DuplexTumble", "two-sided-short-edge") } else { ("None", "one-sided") };
+        options.push((keyword.to_string(), ppd.to_string()));
+        options.push(("sides".to_string(), ipp.to_string()));
+    }
+
     pub fn paper(&self, page_size: Option<&str>) -> Option<(f64, f64)> {
         let name = page_size?;
         self.paper_sizes.get(name).copied().or_else(|| fallback_paper(name))

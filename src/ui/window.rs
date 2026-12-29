@@ -97,7 +97,9 @@ struct Output {
 impl Output {
     /// Sheets of paper used.
     fn paper(&self) -> usize {
-        self.passes[0].sides.len()
+        // The duplexer's single pass holds both sides of every sheet.
+        let sides = self.passes[0].sides.len();
+        if self.job.auto_duplex() { sides / 2 } else { sides }
     }
 
     /// Pages printed, counting copies (one per sheet if printed plainly).
@@ -136,6 +138,7 @@ pub struct Win {
     orientation_row: adw::ComboRow,
     scaling_row: adw::ComboRow,
     booklet_row: adw::ExpanderRow,
+    booklet_auto_row: adw::SwitchRow,
     booklet_sheets_row: adw::ComboRow,
     binding_row: adw::ComboRow,
     gutter_row: adw::SpinRow,
@@ -405,6 +408,10 @@ impl Win {
         let gutter_row = adw::SpinRow::with_range(0.0, 30.0, 1.0);
         gutter_row.set_title("Gutter (mm)");
         gutter_row.set_subtitle("Extra space at the fold");
+        // Hidden until the selected printer turns out to have a duplexer.
+        let booklet_auto_row = switch("Use the printer's automatic duplex", "No reloading: the printer turns each sheet over itself");
+        booklet_auto_row.set_visible(false);
+        booklet_row.add_row(&booklet_auto_row);
         booklet_row.add_row(&booklet_sheets_row);
         booklet_row.add_row(&binding_row);
         booklet_row.add_row(&gutter_row);
@@ -564,6 +571,7 @@ impl Win {
             orientation_row,
             scaling_row,
             booklet_row,
+            booklet_auto_row,
             booklet_sheets_row,
             binding_row,
             gutter_row,
@@ -670,11 +678,19 @@ impl Win {
         w.copies_row.connect_value_notify(clone!(#[weak] w, move |_| w.schedule()));
         w.gutter_row.connect_value_notify(clone!(#[weak] w, move |_| w.schedule()));
         w.duplex_row.connect_enable_expansion_notify(clone!(#[weak] w, move |row| {
-            if !row.enables_expansion() && w.booklet_row.enables_expansion() && !w.applying.get() {
-                // Booklets can't be printed on one side.
-                w.duplex_before_booklet.set(None);
-                w.booklet_row.set_enable_expansion(false);
-                w.toast("Booklet turned off: booklets need two-sided printing");
+            if w.booklet_row.enables_expansion() && !w.applying.get() {
+                if row.enables_expansion() {
+                    // Asking for the manual workflow overrides the duplexer.
+                    w.booklet_auto_row.set_active(false);
+                } else if w.booklet_auto_row.get_visible() {
+                    // Still two-sided, just flipped by the printer instead.
+                    w.booklet_auto_row.set_active(true);
+                } else {
+                    // Booklets can't be printed on one side.
+                    w.duplex_before_booklet.set(None);
+                    w.booklet_row.set_enable_expansion(false);
+                    w.toast("Booklet turned off: booklets need two-sided printing");
+                }
             }
             w.schedule();
         }));
@@ -683,10 +699,19 @@ impl Win {
                 w.applying.set(true);
                 if row.enables_expansion() {
                     w.duplex_before_booklet.set(Some(w.duplex_row.enables_expansion()));
-                    w.duplex_row.set_enable_expansion(true);
+                    w.duplex_row.set_enable_expansion(!w.read_job().auto_duplex());
                 } else if let Some(before) = w.duplex_before_booklet.take() {
                     w.duplex_row.set_enable_expansion(before);
                 }
+                w.applying.set(false);
+            }
+            w.schedule();
+        }));
+        w.booklet_auto_row.connect_active_notify(clone!(#[weak] w, move |row| {
+            if !w.applying.get() && w.booklet_row.enables_expansion() {
+                // Guard so this doesn't bounce back through the manual row's handler.
+                w.applying.set(true);
+                w.duplex_row.set_enable_expansion(!row.is_active());
                 w.applying.set(false);
             }
             w.schedule();
@@ -828,6 +853,8 @@ impl Win {
             backs_reverse: self.backs_reverse_row.is_active(),
             backs_rotate: self.backs_rotate_row.is_active(),
             booklet: self.booklet_row.enables_expansion(),
+            // A preference left on from another printer must not count here.
+            booklet_auto_duplex: self.booklet_auto_row.get_visible() && self.booklet_auto_row.is_active(),
             booklet_sheets: BOOKLET_SHEETS.get(self.booklet_sheets_row.selected() as usize).map(|b| b.1).unwrap_or(0),
             booklet_rtl: BINDINGS.get(self.binding_row.selected() as usize).map(|b| b.1).unwrap_or(false),
             gutter_mm: self.gutter_row.value(),
@@ -846,7 +873,9 @@ impl Win {
         self.rotate_row.set_selected(ROTATIONS.iter().position(|r| r.1 == job.rotate).unwrap_or(0) as u32);
         self.orientation_row.set_selected(ORIENTATIONS.iter().position(|o| o.1 == job.orientation).unwrap_or(0) as u32);
         self.scaling_row.set_selected(SCALINGS.iter().position(|s| s.1 == job.scaling).unwrap_or(0) as u32);
-        self.duplex_row.set_enable_expansion(job.duplex || job.booklet);
+        let auto = job.booklet_auto_duplex && self.booklet_auto_row.get_visible();
+        self.booklet_auto_row.set_active(auto);
+        self.duplex_row.set_enable_expansion(if job.booklet { !auto } else { job.duplex });
         self.backs_reverse_row.set_active(job.backs_reverse);
         self.backs_rotate_row.set_active(job.backs_rotate);
         self.booklet_row.set_enable_expansion(job.booklet);
@@ -854,8 +883,9 @@ impl Win {
         self.binding_row.set_selected(if job.booklet_rtl { 1 } else { 0 });
         self.gutter_row.set_value(job.gutter_mm);
         self.separate_row.set_active(job.separate_docs);
-        if job.booklet && !job.duplex {
-            self.duplex_before_booklet.set(Some(false));
+        if job.booklet {
+            // What to put the manual row back to when the booklet is turned off.
+            self.duplex_before_booklet.set(Some(job.duplex));
         }
         self.applying.set(false);
     }
@@ -917,6 +947,8 @@ impl Win {
         let current = self.read_job();
         let info = cups::printer_info(&name);
         self.build_ppd_groups(&info);
+        // Before apply_job, which needs to know whether the row applies.
+        self.booklet_auto_row.set_visible(info.duplex_keyword().is_some());
         self.printer_info.replace(info);
         let (mut job, ppd) = self.cfg.borrow().printer_settings(&name);
         // These belong to the document, not the printer.
@@ -1421,10 +1453,11 @@ impl Win {
         self.sheets_label.set_text(&plural(paper, "sheet of paper", "sheets of paper"));
         let mut detail = if out.job.booklet {
             let booklets = out.job.booklet_sheets as usize;
+            let how = if out.job.auto_duplex() { "two-sided by the printer" } else { "printed in two passes" };
             if booklets > 0 && paper > booklets {
-                format!("{} to fold · printed in two passes", plural(paper.div_ceil(booklets), "booklet", "booklets"))
+                format!("{} to fold · {how}", plural(paper.div_ceil(booklets), "booklet", "booklets"))
             } else {
-                "One booklet to fold · printed in two passes".to_string()
+                format!("One booklet to fold · {how}")
             }
         } else if out.job.duplex {
             "Printed in two passes: fronts, then backs".to_string()
@@ -1453,6 +1486,7 @@ impl Win {
             format!("{} · {docs}{pages}", doc.title)
         } else {
             match self.output.borrow().as_ref() {
+                Some(out) if out.job.auto_duplex() => format!("{} · booklet spreads, front and back of each sheet", doc.title),
                 Some(out) if out.job.booklet => format!("{} · booklet spreads, fronts then backs", doc.title),
                 Some(out) if out.job.two_sided() => format!("{} · all fronts, then all backs, in print order", doc.title),
                 Some(_) => format!("{} · sheets in print order", doc.title),
@@ -1566,8 +1600,12 @@ impl Win {
         else {
             return;
         };
-        let options = self.cups_options();
+        let mut options = self.cups_options();
+        // Saved first: the override below is for this job only.
         self.remember_printer_settings();
+        if out.job.two_sided() {
+            self.printer_info.borrow().force_duplex(&mut options, out.job.auto_duplex());
+        }
 
         glib::spawn_future_local(clone!(#[weak(rename_to = w)] self, async move {
             w.set_busy(true, "Preparing pages…");
@@ -1587,12 +1625,17 @@ impl Win {
                     return w.error("Print Failed", &e);
                 }
             };
-            if !out.job.two_sided() {
+            if !out.job.two_sided() || out.job.auto_duplex() {
                 w.set_busy(true, "Sending to printer…");
                 let result = submit(&printer, &files[0], &title, &options, ready).await;
                 w.set_busy(false, "");
                 match result {
-                    Ok(_) => w.window.close(),
+                    Ok(_) => {
+                        if out.job.booklet {
+                            w.fold_instructions(&out).await;
+                        }
+                        w.window.close();
+                    }
                     Err(e) => w.error("Print Failed", &e),
                 }
                 return;
@@ -1619,8 +1662,10 @@ impl Win {
             ..JobOptions::default()
         };
         let paper = self.paper().unwrap_or(testpdf::A4);
-        let options = self.read_ppd().into_iter().collect::<Vec<_>>();
+        let mut options = self.read_ppd().into_iter().collect::<Vec<_>>();
         self.remember_printer_settings();
+        // The test is about reloading by hand, so the duplexer must stay out of it.
+        self.printer_info.borrow().force_duplex(&mut options, false);
         glib::spawn_future_local(clone!(#[weak(rename_to = w)] self, async move {
             let tmp = w.tmp.clone();
             let files = gio::spawn_blocking(move || {
@@ -1752,8 +1797,9 @@ impl Win {
         let per = out.job.booklet_sheets as usize;
         let paper = out.paper() / out.job.copies.max(1) as usize;
         let booklets = if per == 0 { 1 } else { paper.div_ceil(per) };
-        let mut body = String::from(
-            "When the back sides have printed, keep the sheets in the order they came out.\n\n\
+        let done = if out.job.auto_duplex() { "printing has finished" } else { "the back sides have printed" };
+        let mut body = format!(
+            "When {done}, keep the sheets in the order they came out.\n\n\
              The sheet with <b>page 1</b> on it goes on the outside. ",
         );
         if booklets > 1 {

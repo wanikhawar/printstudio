@@ -15,7 +15,7 @@ const PER_DOCUMENT: [&str; 2] = ["page_ranges", "copies"];
 /// Chosen for one document at a time, but worth keeping in a preset.
 const PER_JOB: [&str; 1] = ["booklet"];
 /// Describe how the printer handles paper, so presets leave them alone.
-const PER_PRINTER: [&str; 2] = ["backs_reverse", "backs_rotate"];
+const PER_PRINTER: [&str; 3] = ["backs_reverse", "backs_rotate", "booklet_auto_duplex"];
 
 pub type PpdValues = HashMap<String, String>;
 

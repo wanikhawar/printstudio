@@ -91,6 +91,10 @@ pub struct JobOptions {
     /// Two pages side by side on each side of the sheet, ordered so the
     /// folded stack reads as a booklet. Always printed two-sided.
     pub booklet: bool,
+    /// Let the printer's duplexer turn booklet sheets over, instead of the
+    /// guided reload. Only affects booklets: plain two-sided printing on a
+    /// duplex printer is already covered by the driver's own Duplex option.
+    pub booklet_auto_duplex: bool,
     /// Sheets folded together into one booklet; 0 puts every page in one.
     pub booklet_sheets: u32,
     /// Bound on the right, for right-to-left documents.
@@ -117,6 +121,7 @@ impl Default for JobOptions {
             backs_reverse: false,
             backs_rotate: false,
             booklet: false,
+            booklet_auto_duplex: false,
             booklet_sheets: 0,
             booklet_rtl: false,
             gutter_mm: 0.0,
@@ -131,11 +136,19 @@ impl JobOptions {
         self.duplex || self.booklet
     }
 
+    /// Both sides are sent as one job and the printer flips the paper itself.
+    pub fn auto_duplex(&self) -> bool {
+        self.booklet && self.booklet_auto_duplex
+    }
+
     /// Source pages on each side of a sheet.
     pub fn pages_per_side(&self) -> usize {
         if self.booklet { 2 } else { self.nup }
     }
 }
+
+/// Label of the single pass used with a duplexer, where sides alternate.
+const BOTH_SIDES: &str = "Sheets";
 
 /// One trip of paper through the printer.
 #[derive(Clone, Debug, PartialEq)]
@@ -297,6 +310,20 @@ pub fn plan_docs(doc_pages: &[usize], opts: &JobOptions) -> Result<Vec<Pass>, St
     }
     let mut fronts: Vec<Side> = units.iter().map(|u| u[0].clone()).collect();
     let mut backs: Vec<Side> = units.iter().map(|u| u[1].clone()).collect();
+    if opts.auto_duplex() {
+        // A duplexer takes the pages as front, back, front, back. Reversing
+        // therefore has to move whole sheets: reversing single pages would
+        // put each back on the wrong front.
+        let mut sheets: Vec<(Side, Side)> = fronts.into_iter().zip(backs).collect();
+        if opts.reverse {
+            sheets.reverse();
+        }
+        // No 180° turn and no `backs_*` corrections: those describe how a
+        // person reloads the stack. Short-edge duplex already flips the sheet
+        // about the booklet's fold.
+        let sides = sheets.into_iter().flat_map(|(f, b)| [f, b]).collect();
+        return Ok(vec![Pass { sides, rotate180: false, label: BOTH_SIDES }]);
+    }
     if opts.reverse {
         fronts.reverse();
     }
@@ -350,7 +377,13 @@ pub fn side_labels(passes: &[Pass], duplex: bool) -> Vec<String> {
         .iter()
         .flat_map(|p| {
             p.sides.iter().enumerate().map(move |(n, side)| {
-                let prefix = if duplex { format!("{} {}", p.label, n + 1) } else { format!("{}", n + 1) };
+                let prefix = if p.label == BOTH_SIDES {
+                    format!("{} {}", if n % 2 == 0 { "Front" } else { "Back" }, n / 2 + 1)
+                } else if duplex {
+                    format!("{} {}", p.label, n + 1)
+                } else {
+                    format!("{}", n + 1)
+                };
                 format!("{prefix}\t{}", describe_side(side))
             })
         })
@@ -482,6 +515,22 @@ mod tests {
         let p = plan(4, &o).unwrap();
         assert_eq!(order(&p, 0), vec![vec![4, 1], vec![4, 1]]);
         assert_eq!(order(&p, 1), vec![vec![2, 3], vec![2, 3]]);
+    }
+
+    #[test]
+    fn booklet_with_printer_duplex() {
+        // Manual-reload corrections must not leak into the duplexer's job.
+        let o = JobOptions { booklet: true, booklet_auto_duplex: true, backs_rotate: true, backs_reverse: true, ..opts() };
+        let p = plan(8, &o).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].rotate180);
+        assert_eq!(order(&p, 0), vec![vec![8, 1], vec![2, 7], vec![6, 3], vec![4, 5]]);
+        assert_eq!(side_labels(&p, true)[3], "Back 2\tpp. 4–5");
+        // Reverse moves sheets, not single sides.
+        let o = JobOptions { reverse: true, ..o };
+        assert_eq!(order(&plan(8, &o).unwrap(), 0), vec![vec![6, 3], vec![4, 5], vec![8, 1], vec![2, 7]]);
+        // A single page still needs its blank back.
+        assert_eq!(plan(1, &o).unwrap()[0].sides.len(), 2);
     }
 
     #[test]
